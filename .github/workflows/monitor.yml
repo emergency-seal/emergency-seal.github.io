@@ -1,0 +1,66 @@
+# Live-hash and uptime check for the opener. Read-only: it never deploys and never changes the site.
+# Runs on the default branch (main) twice a day and on demand. Uses only curl/sha256sum from the runner (no actions).
+name: Monitor opener
+
+on:
+  schedule:
+    - cron: '17 1,13 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check live hash, status and redirects
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check https://emergency-seal.github.io/open
+        env:
+          EXPECTED: 2336c6a6d65c0a22e2300e6f9dce697044cd1c818b29312ba89d6c635390dc90
+          URL: https://emergency-seal.github.io/open
+        run: |
+          set -euo pipefail
+          fail=0
+          note() { echo "::error::$1"; fail=1; }
+
+          # 1. uptime + status: exactly 200, no redirect followed
+          code=$(curl -sS -o live.html -w '%{http_code}' --max-time 30 "$URL" || echo 000)
+          echo "GET $URL -> $code"
+          [ "$code" = "200" ] || note "live page status $code (expected 200)"
+
+          # 2. live hash
+          if [ -s live.html ]; then
+            got=$(sha256sum live.html | cut -d' ' -f1)
+            echo "live sha256 $got"
+            [ "$got" = "$EXPECTED" ] || note "live hash mismatch: $got (expected $EXPECTED)"
+          fi
+
+          # 3. root serves the same file
+          rcode=$(curl -sSL -o root.html -w '%{http_code}' --max-time 30 https://emergency-seal.github.io/ || echo 000)
+          rgot=$(sha256sum root.html 2>/dev/null | cut -d' ' -f1 || true)
+          echo "GET / -> $rcode $rgot"
+          { [ "$rcode" = "200" ] && [ "$rgot" = "$EXPECTED" ]; } || note "root page differs or is down ($rcode $rgot)"
+
+          # 4. http -> https redirect to the same address
+          loc=$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 30 http://emergency-seal.github.io/open || echo "000 ")
+          echo "GET http://... -> $loc"
+          [ "$loc" = "301 https://emergency-seal.github.io/open" ] || note "unexpected http redirect: $loc"
+
+          # 5. the published SHA256SUMS on the default branch still names the expected hash
+          if ! curl -sSf --max-time 30 https://raw.githubusercontent.com/emergency-seal/emergency-seal.github.io/main/SHA256SUMS -o sums.txt; then
+            note "cannot read SHA256SUMS from main"
+          else
+            grep -q "^$EXPECTED  open.html$" sums.txt || note "SHA256SUMS on main does not list the expected hash"
+          fi
+
+          if [ "$fail" -ne 0 ]; then
+            echo "Monitor FAILED. Treat as an incident: see SECURITY.md (Incident runbook)."
+            exit 1
+          fi
+          echo "Monitor passed."
